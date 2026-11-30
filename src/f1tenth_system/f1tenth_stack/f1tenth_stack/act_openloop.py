@@ -20,6 +20,7 @@ Differences from the SmolVLA node:
 import collections
 import dataclasses
 import json
+import re
 import tempfile
 import threading
 import time
@@ -96,11 +97,15 @@ def image_msg_to_nchw(msg: Image) -> torch.Tensor:
     return t.unsqueeze(0)
 
 
-def task_to_state(task: str) -> np.ndarray:
-    """Same encoding as bag_to_lerobot.py --state-from-task."""
+def task_to_state(task: str, dims: int = 2) -> np.ndarray:
+    """Same encoding as bag_to_lerobot.py --state-from-task:
+    [direction +1 acw / -1 cw, fast 1/0] and, for 3-dim models, side +1 left / -1 right / 0."""
     t = (task or "").lower()
     d = 1.0 if "anticlockwise" in t else (-1.0 if "clockwise" in t else 0.0)
-    return np.array([d, 1.0 if "fast" in t else 0.0], dtype=np.float32)
+    v = [d, 1.0 if "fast" in t else 0.0]
+    if dims >= 3:
+        v.append(1.0 if re.search(r"\bleft\b", t) else (-1.0 if re.search(r"\bright\b", t) else 0.0))
+    return np.array(v, dtype=np.float32)
 
 
 def load_stats(model_dir: Path, stats_path: str, logger):
@@ -179,6 +184,7 @@ class ACTOpenLoop(Node):
             raise RuntimeError("state/action stats not found: copy the dataset's meta/stats.json "
                                "to <model>/dataset_stats.json or set stats_path")
         self.state_mean = st["observation.state"]["mean"].reshape(-1).to(self.device)
+        self.state_dims = int(self.state_mean.numel())
         self.state_std = st["observation.state"]["std"].reshape(-1).to(self.device)
         self.act_mean = st["action"]["mean"].reshape(-1)[:2].numpy()
         self.act_std = st["action"]["std"].reshape(-1)[:2].numpy()
@@ -221,9 +227,10 @@ class ACTOpenLoop(Node):
     # --- inputs ---------------------------------------------------------------
     def _set_task(self, text):
         self.task = text or ""
-        s = torch.from_numpy(task_to_state(self.task)).to(self.device)
-        std = self.state_std.clone() if hasattr(self, "state_std") else torch.ones(2, device=self.device)
-        mean = self.state_mean if hasattr(self, "state_mean") else torch.zeros(2, device=self.device)
+        dims = getattr(self, "state_dims", 2)
+        s = torch.from_numpy(task_to_state(self.task, dims)).to(self.device)
+        std = self.state_std.clone() if hasattr(self, "state_std") else torch.ones(dims, device=self.device)
+        mean = self.state_mean if hasattr(self, "state_mean") else torch.zeros(dims, device=self.device)
         z = (s - mean) / (std + 1e-8)
         z[std < 1e-6] = 0.0          # a state dim that never varied in training (e.g. no "fast" data)
         self.state = z.unsqueeze(0)

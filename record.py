@@ -12,8 +12,8 @@ Replaces rosbags_launch.sh + bag_recorder_node.py. Ctrl+C stops the recording
 cleanly and shuts everything down.
 """
 # ==================== CONFIG (edit these) ====================
-BAG_DIR = "~/bags/track_v6/base_bags/cw/"
-BAG_PREFIX = "cw"                     # bags are named <prefix>_<YYYYmmdd_HHMMSS>
+BAG_DIR = "~/bags/takeovers_r2"
+BAG_PREFIX = "ep"                     # bags are named <prefix>_<YYYYmmdd_HHMMSS>
 TASK = "complete laps anticlockwise slowly"   # published to /task_in at startup
 
 # What to launch (paths relative to the repo root). POLICY_LAUNCH = None for
@@ -32,7 +32,10 @@ PWM_CHIP = 3       # recording LED
 PWM_CHANNEL = 0
 
 ROS_SETUP = "/opt/ros/humble/setup.bash"
-WORKSPACE_SETUP = "install/setup.bash"
+# colcon workspace setup; the first one that exists is sourced (relative = to this file's folder)
+WORKSPACE_SETUPS = ["install/setup.bash", "../install/setup.bash", "~/szymon_ws/install/setup.bash"]
+# message types that must be loadable, or the bag silently misses those topics
+REQUIRED_TYPES = ["ackermann_msgs/msg/AckermannDriveStamped", "std_msgs/msg/Bool", "sensor_msgs/msg/Image"]
 # =============================================================
 
 import argparse
@@ -51,11 +54,35 @@ def ensure_ros_env():
     """Re-run this script inside a shell that has sourced ROS + the workspace."""
     if os.environ.get("_RECORD_PY_SOURCED") == "1":
         return
-    ws = ROOT / WORKSPACE_SETUP
-    src = f"source {ROS_SETUP}" + (f" && source {ws}" if ws.exists() else "")
+    ws = None
+    for cand in WORKSPACE_SETUPS:
+        c = Path(cand).expanduser()
+        c = c if c.is_absolute() else (ROOT / c).resolve()
+        if c.exists():
+            ws = c
+            break
+    if ws is None:
+        print(f"WARNING: no workspace setup found (tried {WORKSPACE_SETUPS})", flush=True)
+    src = f"source {ROS_SETUP}" + (f" && source {ws}" if ws else "")
     args = " ".join(f"'{a}'" for a in sys.argv[1:])
     os.environ["_RECORD_PY_SOURCED"] = "1"
     os.execvp("bash", ["bash", "-c", f"{src} && exec python3 '{Path(__file__).resolve()}' {args}"])
+
+
+def check_types():
+    """Abort if a message type can't be loaded: ros2 bag record -a would silently skip it."""
+    from rosidl_runtime_py.utilities import get_message
+    missing = []
+    for t in REQUIRED_TYPES:
+        try:
+            get_message(t)
+        except Exception:  # noqa: BLE001
+            missing.append(t)
+    if missing:
+        raise SystemExit(f"ERROR: cannot load message types {missing}. Source your workspace "
+                         f"(install/setup.bash) or fix WORKSPACE_SETUPS in {Path(__file__).name}; "
+                         f"otherwise those topics would be missing from every bag.")
+    print("message types OK: " + ", ".join(REQUIRED_TYPES), flush=True)
 
 
 def launch(path):
@@ -116,6 +143,7 @@ def parse_args():
 def main():
     parse_args()          # before re-exec too, so --help works without ROS
     ensure_ros_env()
+    check_types()
     import rclpy
     from rclpy.executors import ExternalShutdownException
     from rclpy.node import Node

@@ -42,6 +42,7 @@ Examples:
       --default-task "complete laps {dir} fast"
 """
 import argparse
+import collections
 import re
 import sys
 import time
@@ -59,6 +60,7 @@ HERE = Path(__file__).resolve().parent
 IMG_TOPIC = "/camera/camera/color/image_raw"
 DEPTH_TOPIC = "/camera/camera/depth/image_rect_raw"
 CMD_TOPIC = "/teleop"
+EXEC_TOPIC = "/ackermann_cmd"   # mux output: what the car was actually commanded
 TASK_TOPIC = "/task"
 HUMAN_TOPIC = "/human_control"
  
@@ -315,15 +317,18 @@ def task_override(bag_dir):
 
 
 def iter_takeover(bag_dir, teleop_max_age, override=None):
-    """Per colour frame: (t, human_ok, rgb_msg, depth_msg, action, task).
+    """Per colour frame: (t, human_ok, rgb_msg, depth_msg, teleop_action, task, exec_action).
     human_ok = /human_control True and /teleop newer than teleop_max_age.
+    exec_action = latest /ackermann_cmd (what the car was actually commanded: the model's
+    /drive or the human's /teleop, after the mux) if newer than teleop_max_age, else None.
     Images are returned undecoded so unused frames cost nothing."""
-    wanted = {IMG_TOPIC, DEPTH_TOPIC, CMD_TOPIC, TASK_TOPIC, HUMAN_TOPIC}
+    wanted = {IMG_TOPIC, DEPTH_TOPIC, CMD_TOPIC, TASK_TOPIC, HUMAN_TOPIC, EXEC_TOPIC}
     reader = open_bag(bag_dir, wanted)
     types = bag_types(reader, wanted)
     if HUMAN_TOPIC not in types:
         raise ValueError(f"no {HUMAN_TOPIC} topic")
     last_cmd, last_cmd_t = None, -1e18
+    last_exec, last_exec_t = None, -1e18
     last_depth, task, human = None, override or "", False
     while reader.has_next():
         topic, data, t_ns = reader.read_next()
@@ -334,7 +339,8 @@ def iter_takeover(bag_dir, teleop_max_age, override=None):
             if last_depth is None:
                 continue
             ok = human and last_cmd is not None and (t - last_cmd_t) <= teleop_max_age
-            yield t, ok, data, last_depth, last_cmd, task
+            ex = last_exec if (last_exec is not None and t - last_exec_t <= teleop_max_age) else None
+            yield t, ok, data, last_depth, last_cmd, task, ex
             continue
         if topic == DEPTH_TOPIC:
             last_depth = data
@@ -342,6 +348,8 @@ def iter_takeover(bag_dir, teleop_max_age, override=None):
         msg = deserialize_message(data, types[topic])
         if topic == CMD_TOPIC:
             last_cmd, last_cmd_t = cmd_vec(msg), t
+        elif topic == EXEC_TOPIC:
+            last_exec, last_exec_t = cmd_vec(msg), t
         elif topic == TASK_TOPIC:
             if msg.data and not override:
                 task = msg.data
@@ -350,36 +358,68 @@ def iter_takeover(bag_dir, teleop_max_age, override=None):
 
 
 def takeover_segments(bag, a):
-    """List of takeovers, each a list of (t, rgb, depth_rgb, action, task); plus stats."""
-    segs, cur = [], []
+    """List of takeovers, each a list of (t, rgb, depth_rgb, action, task); plus stats.
+
+    With a.takeover_preroll > 0 each takeover also gets the frames from that many seconds
+    before the human took over, labelled with what the car was actually commanded
+    (/ackermann_cmd: the model's commands, then the human's). A frame ~latency before the
+    takeover then carries the human correction at plan steps ~latency*fps onward -- the
+    steps lead_s=0 executes -- while its early steps hold the model's own drift, which
+    lead_s=0 never executes."""
+    pre_s = getattr(a, "takeover_preroll", 0.0) or 0.0
+    segs, cur, pre = [], [], collections.deque()
     grid = FrameGrid(a.fps)
-    stats = {"short": 0, "no_dir": 0}
-    for t, ok, img_data, depth_data, act, task in iter_takeover(bag, a.teleop_max_age,
-                                                                task_override(bag)):
+    stats = {"short": 0, "no_dir": 0, "preroll": 0}
+
+    def decode(img_data, depth_data):
+        return (img_np(deserialize_message(img_data, Image)),
+                depth_to_rgb(deserialize_message(depth_data, Image)))
+
+    for t, ok, img_data, depth_data, act, task, ex in iter_takeover(
+            bag, a.teleop_max_age, task_override(bag)):
         if not grid.keep(t):
             continue
         if ok and act[0] >= a.min_speed and not task_valid(task):
             stats["no_dir"] += 1
             ok = False
         if PROGRESS:
-            PROGRESS.tick(sum(map(len, segs)) + len(cur), "takeover frames found")
+            PROGRESS.tick(sum(len(x[0]) for x in segs) + len(cur), "takeover frames found")
         if ok and act[0] >= a.min_speed:
-            cur.append((t, img_np(deserialize_message(img_data, Image)),
-                        depth_to_rgb(deserialize_message(depth_data, Image)), act.copy(), task))
-        elif cur:
-            segs.append(cur)
-            cur = []
+            if not cur and pre_s > 0:        # takeover starts: prepend the pre-roll
+                pre_frames = [f for f in pre if f[0] >= t - pre_s - 1e-6]
+                for (pt, pi, pd, pa, ptask) in pre_frames:
+                    cur.append((pt, *decode(pi, pd), pa.copy(), ptask))
+                n_pre = len(pre_frames)
+                pre.clear()
+            elif not cur:
+                n_pre = 0
+            label = ex if (pre_s > 0 and ex is not None) else act
+            cur.append((t, *decode(img_data, depth_data), label.copy(), task))
+        else:
+            if cur:
+                segs.append((cur, n_pre))
+                cur = []
+            # remember recent frames for the next takeover's pre-roll (moving, valid task)
+            if pre_s > 0:
+                if ex is not None and ex[0] >= a.min_speed and task_valid(task):
+                    pre.append((t, img_data, depth_data, ex.copy(), task))
+                else:
+                    pre.clear()              # stopped / no command: pre-roll must be contiguous
+                while pre and pre[0][0] < t - pre_s - 1e-6:
+                    pre.popleft()
     if cur:
-        segs.append(cur)
+        segs.append((cur, n_pre))
     if PROGRESS:
         PROGRESS.clear()
     out = []
-    for s in segs:
-        s = [f for f in s if f[0] - s[0][0] >= a.takeover_start_trim]
-        if not s or (s[-1][0] - s[0][0] + 1.0 / a.fps) < a.takeover_min_len:
+    for s, n_pre in segs:
+        takeover = s[n_pre:]
+        takeover = [f for f in takeover if f[0] - takeover[0][0] >= a.takeover_start_trim] if takeover else []
+        if not takeover or (takeover[-1][0] - takeover[0][0] + 1.0 / a.fps) < a.takeover_min_len:
             stats["short"] += 1
             continue
-        out.append(s)
+        stats["preroll"] += n_pre
+        out.append(s[:n_pre] + takeover)
     return out, stats
 
 
@@ -430,6 +470,9 @@ def main():
                    help="add each takeover episode this many times (oversampling)")
     p.add_argument("--takeover-min-len", type=float, default=0.5,
                    help="drop takeovers shorter than this [s]")
+    p.add_argument("--takeover-preroll", type=float, default=0.0,
+                   help="prepend this many seconds before each takeover, labelled with the commands the car "
+                        "actually got (/ackermann_cmd); ~inference latency (e.g. 1.0) for lead_s=0")
     p.add_argument("--takeover-start-trim", type=float, default=0.0,
                    help="drop this many seconds from the start of each takeover")
     p.add_argument("--teleop-max-age", type=float, default=0.2,
@@ -562,7 +605,7 @@ def main():
         if st["no_dir"]:
             problems.append(f"{bag.name}: {st['no_dir']} takeover frames dropped, /task has no direction word")
         secs = sum(s[-1][0] - s[0][0] + 1.0 / a.fps for s in segs)
-        print(f"{PROGRESS.tag} {bag.name} (takeovers): {len(segs)} kept, {st['short']} too short, "
+        print(f"{PROGRESS.tag} {bag.name} (takeovers): {len(segs)} kept, {st.get('preroll', 0)} pre-roll frames, {st['short']} too short, "
               f"{secs:.1f} s, x{a.takeover_repeat}{' x2 mirrored' if a.mirror else ''}")
         for seg in segs:
             for _ in range(a.takeover_repeat):

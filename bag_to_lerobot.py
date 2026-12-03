@@ -41,9 +41,13 @@ Examples:
       --out lerobot_output/track_v5 --repo-id local/track_v5 --mirror \
       --default-task "complete laps {dir} fast"
 """
+import os
+os.environ.setdefault("SVT_LOG", "1")   # SVT-AV1: errors only (no 20-line banner per episode)
+
 import argparse
 import collections
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -220,20 +224,90 @@ def state_vec(task):
                     dtype=np.float32)
 
 
+def start_log(path):
+    """Send everything written to stdout/stderr -- including native ffmpeg/encoder output --
+    both to the terminal (or wherever stdout already went) and to `path`."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    orig = os.dup(1)
+    r, w = os.pipe()
+    subprocess.Popen(["tee", "-a", str(path)], stdin=r, stdout=orig, close_fds=True)
+    os.close(r)
+    os.dup2(w, 1)
+    os.dup2(w, 2)
+    os.close(w)
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+
+
+def bag_duration(bag):
+    """Recorded duration [s] from the bag's metadata.yaml (cheap; used as a work estimate)."""
+    try:
+        txt = (Path(bag) / "metadata.yaml").read_text()
+        m = re.search(r"duration:\s*\n\s*nanoseconds:\s*(\d+)", txt)
+        return int(m.group(1)) * 1e-9 if m else 60.0
+    except OSError:
+        return 60.0
+
+
 class Progress:
-    """'[i/N] bag' prefix plus an in-place frame counter on the current line."""
+    """'[i/N] bag' prefix, an in-place counter on a terminal, and a small status file
+    (bag i/N, current step, elapsed, rough time left) that is rewritten every few
+    seconds -- follow it with:  watch -n 2 cat <out>.status"""
 
-    def __init__(self, total):
-        self.total, self.i, self.t0 = total, 0, time.time()
+    def __init__(self, bags, status_path=None, weights=None):
+        self.total, self.i, self.t0 = len(bags), 0, time.time()
         self.tty = sys.stdout.isatty()
+        self.status_path = Path(status_path) if status_path else None
+        self.weights = weights or [1.0] * self.total     # work estimate per bag
+        self.name, self.kind, self.step = "", "", ""
+        self.last = self.last_status = 0.0
+        self.bag_t0 = self.t0
 
-    def next_bag(self, name):
+    def next_bag(self, name, kind=""):
         self.i += 1
-        self.name = name
+        self.name, self.kind, self.step = name, kind, ""
+        self.bag_t0 = time.time()
         self.last = 0.0
+        self.write_status(force=True)
         self.tick(0)
 
+    def set_step(self, text):
+        self.step = text
+        self.write_status()
+
+    def eta_min(self):
+        done = sum(self.weights[: self.i - 1])
+        if done <= 0:
+            return None
+        rate = (self.bag_t0 - self.t0) / done          # seconds of work per unit of weight
+        left = sum(self.weights[self.i - 1:]) * rate - (time.time() - self.bag_t0)
+        return max(left, 0) / 60
+
+    def write_status(self, force=False):
+        if self.status_path is None or (not force and time.time() - self.last_status < 2.0):
+            return
+        self.last_status = time.time()
+        el = (time.time() - self.t0) / 60
+        eta = self.eta_min()
+        lines = [f"bag {self.i}/{self.total}  {self.name}  {self.kind}",
+                 f"step: {self.step}" if self.step else "step: reading bag",
+                 f"elapsed {el:.1f} min, " + (f"about {eta:.0f} min left (rough, by bag length)"
+                                               if eta is not None else "time left: after the first bag"),
+                 f"updated {time.strftime('%H:%M:%S')}"]
+        try:
+            tmp = self.status_path.with_suffix(".tmp")
+            tmp.write_text("\n".join(lines) + "\n")
+            tmp.replace(self.status_path)
+        except OSError:
+            pass
+
+    def finish(self, text):
+        self.step = text
+        self.write_status(force=True)
+
     def tick(self, n, label="frames"):
+        self.write_status()
         if not self.tty or time.time() - self.last < 0.5:
             return
         self.last = time.time()
@@ -487,6 +561,10 @@ def main():
                    help="for bags with no /task; {dir} becomes anticlockwise/clockwise from steering")
     p.add_argument("--lap-teleop-max-age", type=float, default=0.2,
                    help="lap bags: skip frames whose /teleop is older than this [s]; 0 = keep all (old behaviour)")
+    p.add_argument("--log", default="",
+                   help="log file (default <out>.log); 'none' to disable")
+    p.add_argument("--status-file", default="",
+                   help="progress status file (default <out>.status); follow with watch -n 2 cat <file>")
     p.add_argument("--nodir-tasks", nargs="*", default=["stop"],
                    help="tasks that are valid without a direction word (default: stop)")
     p.add_argument("--state-from-task", action="store_true",
@@ -494,6 +572,11 @@ def main():
     p.add_argument("--strict", action="store_true",
                    help="skip bags whose recorded task direction disagrees with their steering")
     a = p.parse_args()
+    if a.log.lower() != "none":
+        log = a.log or (str(Path(a.out).expanduser()) + ".log")
+        Path(log).parent.mkdir(parents=True, exist_ok=True)
+        start_log(log)
+        print(f"log file: {log}   (tail -f {log})", flush=True)
     global STATE_FROM_TASK, NODIR_TASKS
     STATE_FROM_TASK = a.state_from_task
     NODIR_TASKS = {t.strip().lower() for t in a.nodir_tasks}
@@ -518,7 +601,12 @@ def main():
         for folder, n in sorted(per.items()):
             print(f"  {label:8s} {n:3d}  {folder}")
     global PROGRESS
-    PROGRESS = Progress(len(bags) + len(tbags))
+    allbags = list(bags) + list(tbags)
+    weights = [bag_duration(b) * (2 if a.mirror else 1) for b in bags] + \
+              [bag_duration(b) for b in tbags]
+    status = a.status_file or (str(Path(a.out).expanduser()) + ".status")
+    PROGRESS = Progress(allbags, status, weights)
+    print(f"status file: {status}   (watch -n 2 cat {status})", flush=True)
  
     ds = LeRobotDataset.create(
         repo_id=a.repo_id,
@@ -540,7 +628,7 @@ def main():
  
     counts, problems = {}, []
     for bag in bags:
-        PROGRESS.next_bag(bag.name)
+        PROGRESS.next_bag(bag.name, "(laps)")
         d, mean_steer, tasks = scan_bag(bag, a.min_speed)
         if d == 0:
             print(f"{bag.name}: no driving commands, skipped")
@@ -559,6 +647,7 @@ def main():
                     print("SKIPPED", msg)
                     continue
             for mirror in ([False, True] if a.mirror else [False]):
+                PROGRESS.set_step(f"converting {'mirrored' if mirror else 'original'} copy")
                 n = add_episode(ds, bag, ov, a.fps, mirror, counts, use_recorded=False,
                                 max_cmd_age=a.lap_teleop_max_age)
                 print(f"{PROGRESS.tag} {bag.name} ({'mirrored' if mirror else 'original'}): mean steer "
@@ -586,6 +675,7 @@ def main():
             if not tasks:
                 problems.append(f"{bag.name}: no /task recorded, using '{first_task}' from steering")
         for mirror in ([False, True] if a.mirror else [False]):
+            PROGRESS.set_step(f"converting {'mirrored' if mirror else 'original'} copy")
             n = add_episode(ds, bag, first_task, a.fps, mirror, counts, use_recorded,
                         max_cmd_age=a.lap_teleop_max_age)
             shown = mirror_task(first_task) if mirror else first_task
@@ -594,7 +684,7 @@ def main():
     lap_frames = sum(counts.values())
     takeover_frames = 0
     for bag in tbags:
-        PROGRESS.next_bag(bag.name)
+        PROGRESS.next_bag(bag.name, "(takeovers)")
         try:
             segs, st = takeover_segments(bag, a)
         except ValueError as e:
@@ -607,13 +697,17 @@ def main():
         secs = sum(s[-1][0] - s[0][0] + 1.0 / a.fps for s in segs)
         print(f"{PROGRESS.tag} {bag.name} (takeovers): {len(segs)} kept, {st.get('preroll', 0)} pre-roll frames, {st['short']} too short, "
               f"{secs:.1f} s, x{a.takeover_repeat}{' x2 mirrored' if a.mirror else ''}")
-        for seg in segs:
-            for _ in range(a.takeover_repeat):
+        for k, seg in enumerate(segs, 1):
+            for r in range(a.takeover_repeat):
                 for mirror in ([False, True] if a.mirror else [False]):
+                    PROGRESS.set_step(f"writing takeover {k}/{len(segs)}, copy {r + 1}/{a.takeover_repeat}"
+                                      f"{' mirrored' if mirror else ''}")
                     add_frames(ds, seg, mirror, counts)
                     takeover_frames += len(seg)
     print(f"finalizing dataset ... ({(time.time() - PROGRESS.t0) / 60:.1f} min so far)", flush=True)
+    PROGRESS.finish("finalizing dataset (a minute or two)")
     ds.finalize()
+    PROGRESS.finish(f"DONE in {(time.time() - PROGRESS.t0) / 60:.1f} min")
     if tbags:
         print(f"\nlap frames {lap_frames}, takeover frames {takeover_frames} (incl. repeats)")
     print("\nframes per task:")

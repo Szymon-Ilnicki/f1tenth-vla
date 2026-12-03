@@ -11,3 +11,4 @@ models/
 .vscode/
 bags/
 lerobot_output/
+compare_out/
